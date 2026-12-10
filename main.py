@@ -519,6 +519,21 @@ def privacy_page():
 <h2>9. 방침의 변경</h2>
 <p>이 방침은 {PRIVACY_UPDATED}부터 적용됩니다. 내용이 바뀌면 앱 또는 이 페이지를 통해 알립니다.</p>
 <small>시행일: {PRIVACY_UPDATED}</small></body></html>"""
+@app.get("/account-delete", response_class=HTMLResponse)
+def account_delete_page():
+    # Google Play '계정 삭제' 요구사항용 공개 안내 페이지
+    from html import escape
+    email = escape(os.environ.get("PRIVACY_EMAIL", ""))
+    mail = f'<p>앱을 쓸 수 없다면 가입한 이메일로 <a href="mailto:{email}?subject=함께 돌봄 계정 삭제 요청">{email}</a>에 "계정 삭제 요청"을 보내 주세요. 본인 확인 후 7일 안에 삭제하고 알려 드려요.</p>' if email else ""
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>함께 돌봄 계정 삭제</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:0 auto;padding:24px 18px 60px;line-height:1.7;color:#1d2a3a;background:#f7faff}}h1{{color:#1f5fa8}}h2{{font-size:19px;margin-top:26px}}</style></head><body>
+<h1>함께 돌봄 계정 삭제 방법</h1>
+<h2>앱에서 직접 삭제하기</h2>
+<ol><li>함께 돌봄 앱에 로그인해요.</li><li>오른쪽 위 ⚙ <b>설정</b>을 눌러요.</li><li>맨 아래 <b>회원 탈퇴</b>에서 비밀번호를 넣고 <b>탈퇴</b>를 눌러요.</li></ol>
+<h2>앱 없이 요청하기</h2>{mail or "<p>앱 안의 설정 화면에서 탈퇴할 수 있어요.</p>"}
+<h2>삭제되는 정보</h2>
+<p>계정 정보(이름, 이메일, 전화번호, 출생연도), 건강 정보, 기분 기록, 퀘스트와 두뇌 체조 기록, 가족 일정, 내가 올린 가족 소식(글·사진·녹음)과 댓글·좋아요, 가족 연결 정보가 <b>바로 모두 삭제</b>되며 되돌릴 수 없어요. 따로 보관하는 정보는 없어요.</p>
+<p><a href="/privacy">개인정보처리방침 보기</a></p></body></html>"""
 @app.get("/api/plans/month")
 def month_plans(month: str = "", user=Depends(current_user)):
     # 가족 달력: 한 달치 가족 일정 (month=YYYY-MM)
