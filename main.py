@@ -1,4 +1,5 @@
 import os
+import json
 import sqlite3
 import secrets
 import hashlib
@@ -78,7 +79,7 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS quest_completions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, quest_key TEXT NOT NULL,
             round INTEGER NOT NULL DEFAULT 1, completed_at TEXT NOT NULL, kdate TEXT NOT NULL)""")
-        # 가족 연결 (다대다): 어르신 1명에 보호자 여러 명, 보호자 1명에 어르신 여러 명
+        # 가족 연결 (다대다): 어르신 1명에 이음이 여러 명, 이음이 1명에 어르신 여러 명
         conn.execute("""CREATE TABLE IF NOT EXISTS family_links (
             id INTEGER PRIMARY KEY AUTOINCREMENT, senior_id INTEGER NOT NULL, guardian_id INTEGER NOT NULL,
             created_at TEXT NOT NULL, UNIQUE(senior_id, guardian_id))""")
@@ -113,6 +114,8 @@ def init_db():
             ("quest_progress", "media_count", "INTEGER NOT NULL DEFAULT 0"),
             ("activities", "response_ms", "INTEGER"),
             ("users", "phone", "TEXT NOT NULL DEFAULT ''"),
+            # 온보딩: 출생연도(선택), 기존 질환(민감정보 별도 동의 시에만), 온보딩 마친 시각
+            ("users", "birth_year", "INTEGER"), ("users", "health_json", "TEXT NOT NULL DEFAULT ''"), ("users", "health_consent_at", "TEXT"), ("users", "onboarded_at", "TEXT"),
             ("timeline_posts", "circle_senior_id", "INTEGER"), ("family_plans", "senior_id", "INTEGER"), ("quest_completions", "circle_senior_id", "INTEGER"),
             ("timeline_posts", "source_progress_id", "INTEGER UNIQUE"),
             ("users", "email_verified", "INTEGER NOT NULL DEFAULT 0"),
@@ -162,7 +165,7 @@ def migrate_family_links():
     with get_db() as conn:
         for row in conn.execute("SELECT s.id AS senior, g.id AS guardian FROM users s JOIN users g ON g.id = s.linked_user_id WHERE s.role = 'senior' AND g.role = 'guardian' UNION SELECT s.id, g.id FROM users g JOIN users s ON s.id = g.linked_user_id WHERE g.role = 'guardian' AND s.role = 'senior'").fetchall():
             conn.execute("INSERT OR IGNORE INTO family_links (senior_id,guardian_id,created_at) VALUES (?,?,?)", (row[0], row[1], now()))
-        # 게시물·일정·퀘스트 완료가 어느 어르신 가족 것인지 채워 넣기 (어르신 글은 본인, 보호자 글은 처음 연결한 어르신)
+        # 게시물·일정·퀘스트 완료가 어느 어르신 가족 것인지 채워 넣기 (어르신 글은 본인, 이음이 글은 처음 연결한 어르신)
         for table, author in (("timeline_posts", "author_id"), ("family_plans", "user_id"), ("quest_completions", "user_id")):
             column = "senior_id" if table == "family_plans" else "circle_senior_id"
             conn.execute(f"UPDATE {table} SET {column} = {author} WHERE {column} IS NULL AND {author} IN (SELECT id FROM users WHERE role = 'senior')")
@@ -180,7 +183,7 @@ def make_code(conn):
         if not conn.execute("SELECT 1 FROM users WHERE invite_code = ?", (code,)).fetchone(): return code
 FAMILY_LIMIT = 10  # 한 계정에 연결할 수 있는 가족 수
 def family_ids(conn, user_id: int, role: str):
-    # 어르신이면 연결된 보호자들, 보호자면 연결된 어르신들 (연결한 순서대로)
+    # 어르신이면 연결된 이음이들, 이음이면 연결된 어르신들 (연결한 순서대로)
     sql = "SELECT guardian_id AS other FROM family_links WHERE senior_id = ? ORDER BY id" if role == "senior" else "SELECT senior_id AS other FROM family_links WHERE guardian_id = ? ORDER BY id"
     return [row["other"] for row in conn.execute(sql, (user_id,)).fetchall()]
 def guardians_of(conn, senior_id: int): return family_ids(conn, senior_id, "senior")
@@ -192,7 +195,7 @@ def sync_primary(conn, user_id: int):
     row = conn.execute("SELECT role FROM users WHERE id = ?", (user_id,)).fetchone()
     if row: first = family_ids(conn, user_id, row["role"]); conn.execute("UPDATE users SET linked_user_id = ? WHERE id = ?", (first[0] if first else None, user_id))
 def make_link(conn, a, b):
-    if a["role"] == b["role"]: raise HTTPException(status_code=400, detail="보호자와 시니어 코드끼리만 연결할 수 있어요.")
+    if a["role"] == b["role"]: raise HTTPException(status_code=400, detail="이음이와 돌봄이 코드끼리만 연결할 수 있어요.")
     senior, guardian = (a, b) if a["role"] == "senior" else (b, a)
     if conn.execute("SELECT 1 FROM family_links WHERE senior_id = ? AND guardian_id = ?", (senior["id"], guardian["id"])).fetchone(): raise HTTPException(status_code=400, detail="이미 연결된 가족이에요.")
     for person in (senior, guardian):
@@ -205,13 +208,13 @@ def current_user(authorization: Optional[str] = Header(default=None), x_senior_i
         row = conn.execute("SELECT u.* FROM users u JOIN sessions s ON u.id = s.user_id WHERE s.token = ?", (authorization.removeprefix("Bearer "),)).fetchone()
         if not row: raise HTTPException(status_code=401, detail="로그인이 만료되었습니다.")
         user = dict(row); user["family_ids"] = family_ids(conn, row["id"], row["role"])
-    # circle = 지금 보고 있는 '어르신 가족'. 어르신은 자기 자신, 보호자는 앱에서 고른 어르신(연결된 경우에만).
+    # circle = 지금 보고 있는 '어르신 가족'. 어르신은 자기 자신, 이음이는 앱에서 고른 어르신(연결된 경우에만).
     if user["role"] == "senior":
         user["circle"] = user["id"]; user["linked_user_id"] = user["family_ids"][0] if user["family_ids"] else None
     else:
         chosen = int(x_senior_id) if x_senior_id and x_senior_id.isdigit() else None
         user["circle"] = chosen if chosen in user["family_ids"] else (user["family_ids"][0] if user["family_ids"] else None)
-        user["linked_user_id"] = user["circle"]  # 보호자 화면은 '선택한 어르신' 기준으로 계산돼요
+        user["linked_user_id"] = user["circle"]  # 이음이 화면은 '선택한 어르신' 기준으로 계산돼요
     return user
 def admin_emails(): return {email.strip().lower() for email in os.getenv("ADMIN_EMAILS", "").split(",") if email.strip()}
 def is_admin(user): return user["email"].strip().lower() in admin_emails()
@@ -220,7 +223,9 @@ def require_admin(user=Depends(current_user)):
     return user
 def profile(row):
     with get_db() as conn: count = len(family_ids(conn, row["id"], row["role"]))
-    return {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"], "invite_code": row["invite_code"], "linked_user_id": row["linked_user_id"], "is_linked": count > 0, "family_count": count, "is_admin": is_admin(row), "email_verified": bool(row["email_verified"]) if "email_verified" in row.keys() else False, "phone": (row["phone"] if "phone" in row.keys() else "") or ""}
+    col = lambda key, default=None: row[key] if key in row.keys() else default
+    health = json.loads(col("health_json") or "{}") if col("health_json") else {}
+    return {"birth_year": col("birth_year"), "onboarded": bool(col("onboarded_at")), "health_consent": bool(col("health_consent_at")), "health": health, "id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"], "invite_code": row["invite_code"], "linked_user_id": row["linked_user_id"], "is_linked": count > 0, "family_count": count, "is_admin": is_admin(row), "email_verified": bool(row["email_verified"]) if "email_verified" in row.keys() else False, "phone": (row["phone"] if "phone" in row.keys() else "") or ""}
 def activity_owner(user): return user["linked_user_id"] if user["role"] == "guardian" and user["linked_user_id"] else user["id"]
 RELATION_PERIOD_DAYS = 7
 GUARDIAN_OVERVIEW_DAYS = 7
@@ -288,7 +293,7 @@ def signup(payload: SignUpInput):
         if code:
             partner = conn.execute("SELECT * FROM users WHERE invite_code = ?", (code,)).fetchone()
             if not partner: raise HTTPException(status_code=400, detail="연결 코드를 찾을 수 없습니다.")
-            if partner["role"] == payload.role: raise HTTPException(status_code=400, detail="보호자와 시니어 코드는 서로 연결할 수 있어요.")
+            if partner["role"] == payload.role: raise HTTPException(status_code=400, detail="이음이와 돌봄이 코드는 서로 연결할 수 있어요.")
             if len(family_ids(conn, partner["id"], partner["role"])) >= FAMILY_LIMIT: raise HTTPException(status_code=400, detail=f"이 코드의 가족은 이미 {FAMILY_LIMIT}명과 연결되어 있어요.")
         verified = 0
         if mail_enabled():
@@ -421,7 +426,7 @@ def find_email(payload: FindEmailInput):
 def account(user=Depends(current_user)):
     with get_db() as conn:
         family = [dict(row) for row in (conn.execute("SELECT id, name, email, role, phone FROM users WHERE id = ?", (fid,)).fetchone() for fid in user["family_ids"]) if row]
-    # partner: 보호자는 지금 고른 어르신, 어르신은 처음 연결한 보호자 (예전 앱 호환)
+    # partner: 이음이는 지금 고른 어르신, 어르신은 처음 연결한 이음이 (예전 앱 호환)
     partner = next((f for f in family if f["id"] == user["linked_user_id"]), family[0] if family else None)
     return {"user": profile(user), "family": family, "partner": partner, "selected_senior_id": user["circle"] if user["role"] == "guardian" else user["id"], "family_limit": FAMILY_LIMIT, "mail_enabled": mail_enabled()}
 @app.patch("/api/account/name")
@@ -438,6 +443,23 @@ def change_phone(payload: PhoneInput, user=Depends(current_user)):
     digits = re.sub(r"[^0-9]", "", phone)
     if phone and (not re.fullmatch(r"[0-9+\- ]+", phone) or not 9 <= len(digits) <= 13): raise HTTPException(status_code=400, detail="전화번호를 다시 확인해 주세요. (예: 010-1234-5678)")
     with get_db() as conn: conn.execute("UPDATE users SET phone = ? WHERE id = ?", (phone, user["id"])); row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return {"user": profile(row)}
+HEALTH_OPTIONS = {"고혈압", "당뇨", "고지혈증", "심장질환", "뇌졸중", "우울감", "불면", "청력 저하", "시력 저하", "거동 불편", "기억력 문제(진단)", "없음"}
+class OnboardingInput(BaseModel):
+    birth_year: Optional[int] = None
+    health_consent: bool = False
+    conditions: list[str] = []
+    other: str = Field(default="", max_length=100)
+@app.post("/api/account/onboarding")
+def save_onboarding(payload: OnboardingInput, user=Depends(current_user)):
+    # 기존 질환은 '민감정보 수집·이용'에 따로 동의한 경우에만 저장해요. 동의하지 않으면 저장된 질환 정보도 지워요.
+    year = payload.birth_year
+    if year is not None and not 1900 <= year <= datetime.now(KOREA).year: raise HTTPException(status_code=400, detail="출생연도를 다시 확인해 주세요.")
+    conditions = [c for c in dict.fromkeys(payload.conditions) if c in HEALTH_OPTIONS]
+    health = json.dumps({"conditions": conditions, "other": payload.other.strip()}, ensure_ascii=False) if payload.health_consent else ""
+    with get_db() as conn:
+        conn.execute("UPDATE users SET birth_year = ?, health_json = ?, health_consent_at = ?, onboarded_at = COALESCE(onboarded_at, ?) WHERE id = ?", (year, health, now() if payload.health_consent else None, now(), user["id"]))
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
     return {"user": profile(row)}
 class PlanInput(BaseModel): title: str = Field(min_length=1, max_length=40); date: str; quest_key: str = ""
 def plan_dict(row, user_id):
@@ -459,6 +481,14 @@ def upcoming_plans(user=Depends(current_user)):
     if not user["circle"]: return []
     with get_db() as conn:
         rows = conn.execute("SELECT p.*, u.name AS author_name FROM family_plans p JOIN users u ON u.id = p.user_id WHERE p.senior_id = ? AND p.deleted_at IS NULL AND p.plan_date >= ? ORDER BY p.plan_date, p.id LIMIT 3", (user["circle"], today_korea())).fetchall()
+    return [plan_dict(row, user["id"]) for row in rows]
+@app.get("/api/plans/month")
+def month_plans(month: str = "", user=Depends(current_user)):
+    # 가족 달력: 한 달치 가족 일정 (month=YYYY-MM)
+    if not user["circle"]: return []
+    if not re.fullmatch(r"\d{4}-\d{2}", month or ""): month = today_korea()[:7]
+    with get_db() as conn:
+        rows = conn.execute("SELECT p.*, u.name AS author_name FROM family_plans p JOIN users u ON u.id = p.user_id WHERE p.senior_id = ? AND p.deleted_at IS NULL AND substr(p.plan_date,1,7) = ? ORDER BY p.plan_date, p.id", (user["circle"], month)).fetchall()
     return [plan_dict(row, user["id"]) for row in rows]
 @app.delete("/api/plans/{plan_id}")
 def delete_plan(plan_id: int, user=Depends(current_user)):
@@ -533,12 +563,12 @@ def meetup_interests(user=Depends(current_user)):
     return [row["meetup_key"] for row in rows]
 @app.post("/api/meetups/interests")
 def add_meetup_interest(payload: MeetupInterestInput, user=Depends(current_user)):
-    if user["role"] != "senior": raise HTTPException(status_code=403, detail="시니어 계정에서만 관심 등록을 할 수 있습니다.")
+    if user["role"] != "senior": raise HTTPException(status_code=403, detail="돌봄이 계정에서만 관심 등록을 할 수 있습니다.")
     with get_db() as conn: conn.execute("INSERT OR IGNORE INTO meetup_interests (user_id,meetup_key,created_at) VALUES (?,?,?)", (user["id"], payload.meetup_key, now()))
     return {"meetup_key": payload.meetup_key}
 @app.delete("/api/meetups/interests/{meetup_key}")
 def remove_meetup_interest(meetup_key: str, user=Depends(current_user)):
-    if user["role"] != "senior": raise HTTPException(status_code=403, detail="시니어 계정에서만 관심 취소를 할 수 있습니다.")
+    if user["role"] != "senior": raise HTTPException(status_code=403, detail="돌봄이 계정에서만 관심 취소를 할 수 있습니다.")
     with get_db() as conn: conn.execute("DELETE FROM meetup_interests WHERE user_id = ? AND meetup_key = ?", (user["id"], meetup_key))
     return {"meetup_key": meetup_key}
 @app.get("/api/mood/today")
@@ -548,7 +578,7 @@ def mood_today(user=Depends(current_user)):
     return dict(row) if row else {"mood": None, "checkin_date": date, "updated_at": None}
 @app.post("/api/mood")
 def save_mood(payload: MoodInput, user=Depends(current_user)):
-    if user["role"] != "senior": raise HTTPException(status_code=403, detail="시니어 계정에서만 기분을 기록할 수 있습니다.")
+    if user["role"] != "senior": raise HTTPException(status_code=403, detail="돌봄이 계정에서만 기분을 기록할 수 있습니다.")
     if payload.mood not in ("good", "okay", "hard"): raise HTTPException(status_code=400, detail="기분을 다시 선택해 주세요.")
     date, timestamp = today_korea(), now()
     with get_db() as conn:
@@ -568,7 +598,7 @@ def list_activities(days: Optional[int] = None, activity_type: Optional[str] = N
     return [dict(row) | {"is_correct": bool(row["is_correct"])} for row in rows]
 @app.post("/api/activities")
 def create_activity(payload: ActivityInput, user=Depends(current_user)):
-    if user["role"] != "senior": raise HTTPException(status_code=403, detail="시니어 계정에서만 활동을 기록할 수 있습니다.")
+    if user["role"] != "senior": raise HTTPException(status_code=403, detail="돌봄이 계정에서만 활동을 기록할 수 있습니다.")
     with get_db() as conn:
         # 풀이 시간(밀리초)은 0~10분 사이만 저장합니다. 리포트 계산에서는 2분이 넘는 값은 빼요.
         response_ms = payload.response_ms if payload.response_ms is not None and 0 < payload.response_ms <= 600000 else None
@@ -580,7 +610,7 @@ def list_quests(user=Depends(current_user)):
     return [dict(row) | {"completed": bool(row["completed"])} for row in rows]
 @app.post("/api/quests")
 def create_quest(payload: QuestInput, user=Depends(current_user)):
-    if user["role"] != "senior": raise HTTPException(status_code=403, detail="시니어 계정에서만 퀘스트를 기록할 수 있습니다.")
+    if user["role"] != "senior": raise HTTPException(status_code=403, detail="돌봄이 계정에서만 퀘스트를 기록할 수 있습니다.")
     with get_db() as conn:
         cursor = conn.execute("INSERT INTO quests (title,completed,reflection,completed_at,user_id) VALUES (?,?,?,?,?)", (payload.title,int(payload.completed),payload.reflection.strip(),now() if payload.completed else None,user["id"])); row = conn.execute("SELECT * FROM quests WHERE id = ?", (cursor.lastrowid,)).fetchone()
     return dict(row) | {"completed": bool(row["completed"])}
@@ -627,7 +657,7 @@ def next_quest_round(user=Depends(current_user)):
 @app.get("/api/timeline")
 def timeline(before_id: Optional[int] = None, limit: int = 20, user=Depends(current_user)):
     safe_limit = min(max(limit, 1), 20)
-    # 같은 어르신 가족(어르신 + 연결된 보호자들)이 이 어르신에게 올린 게시물. 가족이 없으면 내 게시물만.
+    # 같은 어르신 가족(어르신 + 연결된 이음이들)이 이 어르신에게 올린 게시물. 가족이 없으면 내 게시물만.
     sql = "SELECT p.*, u.name AS author_name, u.role AS author_role FROM timeline_posts p JOIN users u ON u.id=p.author_id WHERE p.deleted_at IS NULL AND " + ("p.circle_senior_id = ?" if user["circle"] else "p.author_id = ?")
     params = [user["circle"] or user["id"]]
     if before_id: sql += " AND p.id < ?"; params.append(before_id)
@@ -769,9 +799,9 @@ def remove_article(article_id: int, user=Depends(require_admin)):
     return {"ok": True}
 @app.get("/api/guardian/overview")
 def guardian_overview(user=Depends(current_user)):
-    if user["role"] != "guardian": raise HTTPException(status_code=403, detail="보호자 계정에서만 볼 수 있습니다.")
+    if user["role"] != "guardian": raise HTTPException(status_code=403, detail="이음이 계정에서만 볼 수 있습니다.")
     if not user["linked_user_id"]:
-        return {"senior": {"name": None, "linked": False, "last_activity_at": None}, "status": "unknown", "signals": [], "recommendation": {"title": "연결된 시니어를 기다리고 있어요", "body": "연결 코드를 나누면 활동 기록을 함께 살펴볼 수 있어요.", "action": "none"}}
+        return {"senior": {"name": None, "linked": False, "last_activity_at": None}, "status": "unknown", "signals": [], "recommendation": {"title": "연결된 돌봄이를 기다리고 있어요", "body": "연결 코드를 나누면 활동 기록을 함께 살펴볼 수 있어요.", "action": "none"}}
     end = datetime.now(KOREA).date(); start = end - timedelta(days=GUARDIAN_OVERVIEW_DAYS - 1); previous_start = start - timedelta(days=GUARDIAN_OVERVIEW_DAYS); previous_end = start - timedelta(days=1); senior_id = user["linked_user_id"]
     def period_count(conn, table, column, user_id, begin, finish):
         return conn.execute(f"SELECT COUNT(*) AS count FROM {table} WHERE {column} = ? AND date(created_at) BETWEEN ? AND ?", (user_id, begin.isoformat(), finish.isoformat())).fetchone()["count"]
@@ -824,9 +854,22 @@ def guardian_overview(user=Depends(current_user)):
 REPORT_POINTS = {
     "contact_quest": 40, "share": 30, "comment": 15, "like": 5,          # 연락
     "quest_done": 50, "quest_share": 25, "quest_care": 25,                 # 오늘의 퀘스트
-    "mood": 50, "mind_quest": 50,                                          # 마음
+                                                                           # 마음: 기분으로만 매겨요 (MOOD_SCORE)
     "brain_solve": 4, "brain_correct": 12, "brain_speed": 20,              # 두뇌 (문제당 풀이·정답, 속도)
 }
+MOOD_SCORE = {"good": 100, "okay": 70, "hard": 30}   # 좋아요/보통/힘들어요. 기분을 안 남긴 날은 '마음'을 종합에서 빼요.
+MOOD_ALERT_STREAK = 2              # 힘든 날이 연달아 이만큼이면 이음이에게 알려요
+MOOD_ALERT_WEEK = 3                # 또는 최근 7일 중 이만큼 힘든 날이 있으면 알려요
+def mood_alert(conn, senior_id: int, today: str):
+    rows = conn.execute("SELECT checkin_date, mood FROM mood_checkins WHERE user_id = ? AND checkin_date BETWEEN ? AND ? ORDER BY checkin_date DESC", (senior_id, _day_shift(today, -6), today)).fetchall()
+    hard = sum(1 for r in rows if r["mood"] == "hard"); streak = 0
+    for r in rows:  # 가장 최근 기록부터 연달아 '힘들어요'인 날 (기록 없는 날은 건너뛰어요)
+        if r["mood"] != "hard": break
+        streak += 1
+    if streak >= MOOD_ALERT_STREAK: text = f"최근 {streak}번 연달아 '힘들어요'를 남기셨어요."
+    elif hard >= MOOD_ALERT_WEEK: text = f"최근 7일 중 {hard}일 '힘들어요'를 남기셨어요."
+    else: return None
+    return {"hard_days": hard, "streak": streak, "title": "마음을 살펴 주세요", "message": text + " 오늘 짧게 전화해서 안부를 여쭤 보세요. 힘든 마음이 2주 넘게 이어지면 가까운 정신건강복지센터(☎ 1577-0199)와 상담해 보세요."}
 REPORT_DAILY_QUESTIONS = 5          # 오늘의 두뇌 체조 문제 수
 REPORT_CARE_TEXT_LEN = 30           # '정성 기록'으로 보는 글 길이
 REPORT_TIME_CAP_MS = 120000         # 2분이 넘는 풀이 시간은 계산에서 제외
@@ -847,7 +890,8 @@ QUEST_CATEGORIES = {
     "guardian-thanks": "contact", "guardian-phone-tip": "contact", "guardian-gift": "contact", "guardian-health": "contact",
 }
 MOOD_TEXT = {"good": "좋아요", "okay": "보통", "hard": "힘들어요"}
-COG_TYPE_LABEL = {"날짜": "날짜·시간", "계산": "계산", "기억": "기억", "언어": "말·속담", "상식": "생활 상식"}
+# 두뇌 체조 영역 (6개 인지 영역). 예전 기록(날짜·계산·상식)도 이름이 보이게 남겨 둬요.
+COG_TYPE_LABEL = {"주의": "집중력", "집행": "판단력", "기억": "기억력", "언어": "언어", "지각": "공간 감각", "사회": "마음 읽기", "날짜": "날짜·시간", "계산": "계산", "상식": "생활 상식"}
 def _median(values):
     values = sorted(values)
     if not values: return None
@@ -866,9 +910,9 @@ def _speed_baseline(conn, senior_id: int, day: str):
         values = _valid_ms(_day_answers(conn, senior_id, _day_shift(day, -back)))
         if values: medians.append(_median(values))
     return _median(medians) if len(medians) >= REPORT_SPEED_MIN_DAYS else None
-def report_day(conn, senior_id: int, guardian_ids, day: str, with_speed: bool = True):
+def report_day(conn, senior_id: int, guardian_ids, day: str, with_speed: bool = True, hide_mind: bool = False):
     P = REPORT_POINTS; members = [senior_id] + list(guardian_ids or [])
-    # 보호자의 퀘스트는 이 어르신을 골라 두고 한 것만 셉니다.
+    # 이음이의 퀘스트는 이 어르신을 골라 두고 한 것만 셉니다.
     done = conn.execute(f"SELECT c.user_id, c.quest_key, (SELECT title FROM quest_progress q WHERE q.user_id = c.user_id AND q.quest_key = c.quest_key) AS title FROM quest_completions c WHERE c.user_id IN ({_marks(members)}) AND c.kdate = ? AND (c.user_id = ? OR c.circle_senior_id = ?)", (*members, day, senior_id, senior_id)).fetchall()
     mine = [row for row in done if row["user_id"] == senior_id]
     of = lambda rows, cat: [row for row in rows if QUEST_CATEGORIES.get(row["quest_key"]) == cat]
@@ -878,7 +922,7 @@ def report_day(conn, senior_id: int, guardian_ids, day: str, with_speed: bool = 
     comments = count("SELECT COUNT(*) FROM post_comments c JOIN timeline_posts p ON p.id = c.post_id WHERE p.circle_senior_id = ? AND c.deleted_at IS NULL AND substr(c.created_at,1,10) = ?", senior_id, day)
     likes = count("SELECT COUNT(*) FROM post_likes l JOIN timeline_posts p ON p.id = l.post_id WHERE p.circle_senior_id = ? AND substr(l.created_at,1,10) = ?", senior_id, day)
     items = {}
-    # 1. 오늘의 연락 (시니어·보호자 둘 다)
+    # 1. 오늘의 연락 (돌봄이·이음이 둘 다)
     contact_q = of(done, "contact")
     score = min(100, (P["contact_quest"] if contact_q else 0) + P["share"] * shares + P["comment"] * comments + P["like"] * likes)
     parts = ([f"연락 퀘스트({titles(contact_q)})"] if contact_q else []) + ([f"가족 소식 공유 {shares}건"] if shares else []) + ([f"댓글 {comments}개"] if comments else []) + ([f"좋아요 {likes}개"] if likes else [])
@@ -896,7 +940,8 @@ def report_day(conn, senior_id: int, guardian_ids, day: str, with_speed: bool = 
     # 4. 마음: 기분 기록 + 마음 퀘스트
     mood = conn.execute("SELECT mood FROM mood_checkins WHERE user_id = ? AND checkin_date = ?", (senior_id, day)).fetchone()
     mind_q = of(mine, "mind")
-    score = (P["mood"] if mood else 0) + (P["mind_quest"] if mind_q else 0)
+    # 돌봄이 본인 화면에서는 마음 점수를 숨겨요 (기분을 점수로 평가받는 느낌이 들지 않게). 종합에서도 빠져요.
+    score = None if hide_mind or not mood else MOOD_SCORE.get(mood["mood"], 70)
     parts = ([f"오늘 기분: {MOOD_TEXT.get(mood['mood'], mood['mood'])}"] if mood else []) + ([f"마음 퀘스트({titles(mind_q)})"] if mind_q else [])
     items["mind"] = {"score": score, "detail": " · ".join(parts) if parts else "오늘은 아직 기분을 남기지 않았어요", "mood": mood["mood"] if mood else None}
     # 5. 두뇌: 풀이 + 정답 + 속도(본인 평소 대비)
@@ -941,7 +986,7 @@ def _brain_change(conn, senior_id: int, today: str):
     return {"status": "stable", "message": "최근 2주 정답률과 풀이 시간이 평소와 비슷해요.", "recent": recent, "base": base}
 SENIOR_TIPS = {"contact": "오늘 한 일을 가족과 나눠 볼까요?", "quest": "오늘의 퀘스트를 하나 해 볼까요?", "mind": "오늘 기분을 남겨 볼까요?", "brain": "오늘의 두뇌 체조 5문제를 풀어 볼까요?"}
 GUARDIAN_TIPS = {
-    "contact": ("어르신 소식에 반응해 주세요", "가족 소식에 댓글이나 좋아요를 남기면 연락 점수가 올라가고, 어르신께 큰 힘이 돼요."),
+    "contact": ("돌봄이님 소식에 반응해 주세요", "가족 소식에 댓글이나 좋아요를 남기면 연락 점수가 올라가고, 돌봄이님께 큰 힘이 돼요."),
     "quest": ("퀘스트를 함께 응원해 주세요", "하루 한 개 퀘스트를 꾸준히 하실 수 있도록 안부 전화로 응원해 보세요."),
     "mind": ("마음을 살펴 주세요", "기분 기록이 적거나 힘든 날이 있었어요. 짧은 통화로 마음을 나눠 보세요."),
     "brain": ("두뇌 체조를 권해 주세요", "하루 5문제를 꾸준히 풀면 변화를 더 정확하게 살펴볼 수 있어요."),
@@ -959,7 +1004,7 @@ def daily_report(user=Depends(current_user)):
             UNION ALL SELECT MIN(substr(completed_at,1,10)) FROM activities WHERE user_id = :sid
             UNION ALL SELECT MIN(checkin_date) FROM mood_checkins WHERE user_id = :sid
             UNION ALL SELECT MIN(substr(created_at,1,10)) FROM timeline_posts WHERE author_id = :sid AND deleted_at IS NULL)""", {"sid": senior_id}).fetchone()[0] or "9999-12-31"
-        days = [report_day(conn, senior_id, partner_id, _day_shift(today, -back), with_speed=True) for back in range(13, -1, -1)]
+        days = [report_day(conn, senior_id, partner_id, _day_shift(today, -back), with_speed=True, hide_mind=user["role"] == "senior") for back in range(13, -1, -1)]
         this_week, last_week = days[7:], days[:7]
         # 처음 7일은 쌓인 날만큼 평균(1일차는 1일차만, 2일차는 1~2일차…), 그 뒤로는 최근 7일 평균.
         # 오늘 아직 기록이 없으면 오늘은 빼요. (아침에 앱을 열자마자 신호가 떨어지지 않게)
@@ -974,11 +1019,12 @@ def daily_report(user=Depends(current_user)):
         lowest_today = sorted((item["score"], key) for key, item in today_report["items"].items() if item["score"] is not None and key in SENIOR_TIPS)
         senior_tip = SENIOR_TIPS[lowest_today[0][1]] if lowest_today and lowest_today[0][0] < 70 else "오늘도 정말 잘하셨어요!"
         brain_change = _brain_change(conn, senior_id, today)
-        recs = []
+        recs = []; alert = mood_alert(conn, senior_id, today) if user["role"] == "guardian" else None
+        if alert: recs.append({"title": alert["title"], "reason": alert["message"]})
         if brain_change["status"] == "changed": recs.append({"title": "두뇌 체조 변화를 살펴봐 주세요", "reason": brain_change["message"]})
         for key in sorted(GUARDIAN_TIPS, key=lambda k: compare[k]["this_week"] if compare[k]["this_week"] is not None else 0):
             avg = compare[key]["this_week"]
-            if avg is None or avg >= 70 or len(recs) >= 3: continue
+            if avg is None or avg >= 70 or len(recs) >= 3 or (key == "mind" and alert): continue
             last = compare[key]["last_week"]
             trend = "" if last is None else f" (지난주 {last}점)" if last == avg else f" (지난주 {last}점보다 {'낮아요' if avg < last else '높아요'})"
             recs.append({"title": GUARDIAN_TIPS[key][0], "reason": f"이번 주 {REPORT_LABELS[key]} 평균 {avg}점{trend}. {GUARDIAN_TIPS[key][1]}"})
@@ -992,7 +1038,7 @@ def daily_report(user=Depends(current_user)):
         "items": [{"key": key, "label": REPORT_LABELS[key], **today_report["items"][key]} for key in REPORT_LABELS],
         "overall": today_report["overall"], "signal_score": signal_score, "signal_days": signal_days,
         "days": [{"date": d["date"], "overall": d["overall"], "scores": {k: v["score"] for k, v in d["items"].items()}} for d in this_week],
-        "compare": compare, "consistency": consistency, "senior_tip": senior_tip, "recommendations": recs[:3],
+        "compare": compare, "consistency": consistency, "senior_tip": senior_tip, "recommendations": recs[:3], "mood_alert": alert,
         "brain": {"change": brain_change, "week": {"all": brain_7[0], "by_type": brain_7[1]}, "month": {"all": brain_30[0], "by_type": brain_30[1]}},
     }
 @app.get("/api/report/relation")
@@ -1021,8 +1067,8 @@ def save_app_state(payload: AppStateInput, user=Depends(current_user)):
     return {"mode": payload.mode, "step": max(0,payload.step)}
 @app.get("/api/guardian/report")
 def guardian_report(days: int = 7, user=Depends(current_user)):
-    if user["role"] != "guardian": raise HTTPException(status_code=403, detail="보호자 계정에서만 볼 수 있습니다.")
-    if not user["linked_user_id"]: raise HTTPException(status_code=400, detail="연결된 시니어가 있어야 리포트를 볼 수 있습니다.")
+    if user["role"] != "guardian": raise HTTPException(status_code=403, detail="이음이 계정에서만 볼 수 있습니다.")
+    if not user["linked_user_id"]: raise HTTPException(status_code=400, detail="연결된 돌봄이가 있어야 리포트를 볼 수 있습니다.")
     safe_days = 7 if days == 7 else 30
     end = datetime.now(KOREA).date(); start = end - timedelta(days=safe_days - 1); senior_id = user["linked_user_id"]
     week_starts = []
