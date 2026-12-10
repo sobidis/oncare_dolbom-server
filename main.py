@@ -312,6 +312,41 @@ def login(payload: LoginInput):
         if not user or not password_ok(payload.password, user["password_hash"]): raise HTTPException(status_code=401, detail="이메일 또는 비밀번호를 확인해 주세요.")
         token = secrets.token_urlsafe(32); conn.execute("INSERT INTO sessions (token,user_id,created_at) VALUES (?,?,?)", (token, user["id"], now()))
     return {"token": token, "user": profile(user)}
+# ---------- 구글 로그인 ----------
+# 서버 환경변수 GOOGLE_CLIENT_IDS에 '웹 클라이언트 ID'를 넣어요 (쉼표로 여러 개 가능). 비어 있으면 구글 로그인은 꺼져요.
+class GoogleAuthInput(BaseModel): id_token: str = Field(min_length=20, max_length=4096); role: str = ""; partner_code: str = ""
+def verify_google_token(token: str):
+    import urllib.request, urllib.parse
+    allowed = [c.strip() for c in os.environ.get("GOOGLE_CLIENT_IDS", "").split(",") if c.strip()]
+    if not allowed: raise HTTPException(status_code=503, detail="구글 로그인이 아직 준비되지 않았어요.")
+    try:
+        with urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo?id_token=" + urllib.parse.quote(token), timeout=10) as res: info = json.loads(res.read())
+    except Exception: raise HTTPException(status_code=401, detail="구글 로그인을 확인하지 못했어요. 다시 시도해 주세요.")
+    if info.get("aud") not in allowed or info.get("iss") not in ("accounts.google.com", "https://accounts.google.com") or str(info.get("email_verified")).lower() != "true" or not info.get("email"):
+        raise HTTPException(status_code=401, detail="구글 계정을 확인하지 못했어요.")
+    return info
+@app.post("/api/auth/google")
+def google_auth(payload: GoogleAuthInput):
+    info = verify_google_token(payload.id_token); email = info["email"].strip().lower()
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if not user:
+            # 처음 온 사람: 돌봄이/이음이를 고른 뒤 다시 보내 달라고 알려요.
+            if payload.role not in ("guardian", "senior"): return {"needs_role": True, "name": info.get("name") or email.split("@")[0], "email": email}
+            partner = None; code = payload.partner_code.strip().upper()
+            if code:
+                partner = conn.execute("SELECT * FROM users WHERE invite_code = ?", (code,)).fetchone()
+                if not partner: raise HTTPException(status_code=400, detail="연결 코드를 찾을 수 없습니다.")
+                if partner["role"] == payload.role: raise HTTPException(status_code=400, detail="이음이와 돌봄이 코드는 서로 연결할 수 있어요.")
+                if len(family_ids(conn, partner["id"], partner["role"])) >= FAMILY_LIMIT: raise HTTPException(status_code=400, detail=f"이 코드의 가족은 이미 {FAMILY_LIMIT}명과 연결되어 있어요.")
+            name = (info.get("name") or email.split("@")[0]).strip()[:40]
+            cursor = conn.execute("INSERT INTO users (name,email,password_hash,role,invite_code,linked_user_id,created_at,email_verified) VALUES (?,?,?,?,?,?,?,1)", (name, email, password_hash(secrets.token_urlsafe(24)), payload.role, make_code(conn), None, now()))
+            user = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            if partner: make_link(conn, partner, user); user = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        elif not user["email_verified"]:
+            conn.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (user["id"],)); user = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        token = secrets.token_urlsafe(32); conn.execute("INSERT INTO sessions (token,user_id,created_at) VALUES (?,?,?)", (token, user["id"], now()))
+    return {"token": token, "user": profile(user)}
 @app.post("/api/auth/link")
 def link_partner(payload: LinkInput, user=Depends(current_user)):
     # 이미 연결된 가족이 있어도 코드로 가족을 더 추가할 수 있어요. (최대 FAMILY_LIMIT명)
