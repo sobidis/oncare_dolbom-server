@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Depends, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "app.db"))
@@ -482,6 +482,43 @@ def upcoming_plans(user=Depends(current_user)):
     with get_db() as conn:
         rows = conn.execute("SELECT p.*, u.name AS author_name FROM family_plans p JOIN users u ON u.id = p.user_id WHERE p.senior_id = ? AND p.deleted_at IS NULL AND p.plan_date >= ? ORDER BY p.plan_date, p.id LIMIT 3", (user["circle"], today_korea())).fetchall()
     return [plan_dict(row, user["id"]) for row in rows]
+# ---------- 개인정보처리방침 (Play Console 등록용 공개 페이지) ----------
+# 운영자 이름과 연락처는 코드에 적지 않고 서버 환경변수 PRIVACY_OWNER, PRIVACY_EMAIL로 넣어요.
+PRIVACY_UPDATED = "2026-12-11"
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_page():
+    from html import escape
+    owner = escape(os.environ.get("PRIVACY_OWNER", "함께 돌봄 운영팀")); email = escape(os.environ.get("PRIVACY_EMAIL", ""))
+    contact = f'<a href="mailto:{email}">{email}</a>' if email else "앱 안의 설정 화면"
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>함께 돌봄 개인정보처리방침</title><style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:0 auto;padding:24px 18px 60px;line-height:1.7;color:#1d2a3a;background:#f7faff}}h1{{color:#1f5fa8}}h2{{margin-top:28px;font-size:19px;border-left:4px solid #2169bd;padding-left:10px}}table{{border-collapse:collapse;width:100%;background:#fff}}td,th{{border:1px solid #d6e2f0;padding:8px;text-align:left;vertical-align:top}}th{{background:#eaf2fb}}small{{color:#66768c}}</style></head><body>
+<h1>함께 돌봄 개인정보처리방침</h1>
+<p>{owner}(이하 "운영자")는 「개인정보 보호법」에 따라 '함께 돌봄' 앱 이용자의 개인정보를 보호하고, 관련 고충을 신속하게 처리하기 위해 다음과 같이 개인정보처리방침을 둡니다.</p>
+<h2>1. 수집하는 개인정보와 이용 목적</h2>
+<table><tr><th>구분</th><th>항목</th><th>이용 목적</th></tr>
+<tr><td>필수</td><td>이름, 이메일, 비밀번호(암호화하여 저장), 역할(돌봄이/이음이)</td><td>회원 가입, 로그인, 본인 확인</td></tr>
+<tr><td>선택</td><td>전화번호, 출생연도</td><td>가족 간 전화 연결, 리포트 해석</td></tr>
+<tr><td>민감정보(별도 동의)</td><td>기존 질환 등 건강 정보</td><td>활동 리포트의 기준점(베이스라인) 설정과 결과 해석</td></tr>
+<tr><td>서비스 이용 기록</td><td>기분 기록, 퀘스트 수행 기록, 두뇌 체조(인지 활동) 응답과 풀이 시간, 가족 일정, 가족 소식(글·사진·녹음), 댓글·좋아요, 가족 연결 정보</td><td>서비스 제공, 가족과의 공유, 활동 리포트 작성, 이음이에게 마음 상태 알림</td></tr></table>
+<p>건강 정보는 따로 동의한 경우에만 수집하며, 동의하지 않아도 앱의 모든 기능을 쓸 수 있습니다. 앱의 리포트와 신호는 참고 정보이며 의료적 진단이 아닙니다.</p>
+<h2>2. 보유 및 이용 기간</h2>
+<p>회원 탈퇴 시까지 보유하며, 탈퇴하면 지체 없이 파기합니다. 건강 정보는 동의를 철회하면 즉시 삭제합니다(앱 설정 &gt; 나이·건강 정보 &gt; 동의 철회). 다른 법령에 보관 의무가 있으면 그 기간 동안 보관합니다.</p>
+<h2>3. 개인정보의 제3자 제공</h2>
+<p>운영자는 이용자의 개인정보를 제3자에게 제공하지 않습니다. 다만 이용자가 가족으로 연결한 사용자(돌봄이·이음이)에게는 서비스 제공을 위해 활동 기록과 리포트가 공유됩니다. 법령에 따른 요청이 있는 경우는 예외로 합니다.</p>
+<h2>4. 개인정보 처리의 위탁</h2>
+<p>서비스 서버는 '모두의 AI 실험실'에서 제공하는 클라우드 서버(네이버 클라우드 기반)에서 운영됩니다. 이 외에 개인정보 처리를 위탁하지 않습니다.</p>
+<h2>5. 파기 절차 및 방법</h2>
+<p>보유 기간이 끝나거나 처리 목적이 달성된 개인정보는 지체 없이 파기합니다. 전자적 파일은 복구할 수 없는 방법으로 삭제합니다.</p>
+<h2>6. 이용자의 권리와 행사 방법</h2>
+<p>이용자는 언제든지 자신의 개인정보를 조회·수정하거나 삭제(회원 탈퇴), 처리 정지를 요구할 수 있습니다. 앱의 설정 화면에서 직접 하거나 아래 연락처로 요청할 수 있습니다.</p>
+<h2>7. 안전성 확보 조치</h2>
+<p>모든 통신은 HTTPS로 암호화하며, 비밀번호는 복원할 수 없는 방식으로 암호화하여 저장합니다. 개인정보에 접근할 수 있는 사람을 최소한으로 제한합니다.</p>
+<h2>8. 개인정보 보호책임자</h2>
+<p>책임자: {owner}<br>연락처: {contact}</p>
+<p>개인정보 침해에 대한 신고나 상담은 개인정보침해신고센터(privacy.kisa.or.kr, ☎ 118), 개인정보분쟁조정위원회(www.kopico.go.kr, ☎ 1833-6972)에 문의할 수 있습니다.</p>
+<h2>9. 방침의 변경</h2>
+<p>이 방침은 {PRIVACY_UPDATED}부터 적용됩니다. 내용이 바뀌면 앱 또는 이 페이지를 통해 알립니다.</p>
+<small>시행일: {PRIVACY_UPDATED}</small></body></html>"""
 @app.get("/api/plans/month")
 def month_plans(month: str = "", user=Depends(current_user)):
     # 가족 달력: 한 달치 가족 일정 (month=YYYY-MM)
