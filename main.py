@@ -523,6 +523,33 @@ def upcoming_plans(user=Depends(current_user)):
 # ---------- 개인정보처리방침 (Play Console 등록용 공개 페이지) ----------
 # 운영자 이름과 연락처는 코드에 적지 않고 서버 환경변수 PRIVACY_OWNER, PRIVACY_EMAIL로 넣어요.
 PRIVACY_UPDATED = "2026-12-11"
+# ---------- 설치 안내 (실증 현장 QR 1개용) ----------
+# 링크가 바뀌면 서버 환경변수 INSTALL_GROUP_URL, INSTALL_TEST_URL로 바꿀 수 있어요. (QR은 다시 인쇄하지 않아도 돼요)
+@app.get("/install", response_class=HTMLResponse)
+def install_page():
+    from html import escape
+    group = escape(os.environ.get("INSTALL_GROUP_URL", "https://groups.google.com/g/oncare-dolbom-test"))
+    test = escape(os.environ.get("INSTALL_TEST_URL", "https://play.google.com/apps/testing/com.hamkke.dolbom"))
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>함께 돌봄 설치하기</title>
+<style>*{{box-sizing:border-box}}body{{margin:0;font-family:system-ui,"Noto Sans KR",sans-serif;background:#f3f7fc;color:#173153;font-size:20px;line-height:1.55}}
+header{{background:linear-gradient(120deg,#4a9be8,#1d5fae);color:#fff;padding:26px 20px 30px}}header h1{{margin:0;font-size:30px}}header p{{margin:6px 0 0;font-size:19px}}
+main{{padding:18px 16px 40px;max-width:560px;margin:0 auto}}.step{{background:#fff;border:3px solid #d6e4f5;border-radius:24px;padding:22px 20px;margin-bottom:18px}}
+.step.done{{border-color:#38a879;background:#f2fbf6}}.step h2{{margin:0 0 6px;font-size:25px;display:flex;align-items:center;gap:10px}}
+.num{{display:inline-flex;width:40px;height:40px;border-radius:50%;background:#2169bd;color:#fff;align-items:center;justify-content:center;font-size:22px;flex:none}}.done .num{{background:#38a879}}
+.step p{{margin:6px 0 14px}}b{{color:#2169bd}}.btn{{display:block;text-align:center;text-decoration:none;background:#2169bd;color:#fff;font-size:24px;font-weight:700;padding:18px;border-radius:18px}}
+.done .btn{{background:#fff;color:#2b8a5f;border:2px solid #38a879}}.tip{{font-size:17px;color:#4d5f78}}.check{{display:none;color:#2b8a5f;font-weight:700}}.done .check{{display:inline}}</style></head><body>
+<header><h1>함께 돌봄 설치하기</h1><p>아래 버튼을 <b style="color:#fff">1번 → 2번</b> 순서로 눌러 주세요</p></header>
+<main>
+<section class="step" id="s1"><h2><span class="num">1</span>모임 가입 <span class="check">✓ 완료</span></h2>
+<p>버튼을 누르고 열린 화면에서 <b>'그룹 가입'</b>을 누르세요.<br>가입이 끝나면 <b>뒤로 가기</b>를 눌러 이 화면으로 돌아오세요.</p>
+<a class="btn" id="b1" href="{group}" target="_blank" rel="noopener">① 모임 가입하기</a></section>
+<section class="step" id="s2"><h2><span class="num">2</span>앱 설치</h2>
+<p><b>'테스터 되기'</b>를 누르고 <b>'Google Play에서 다운로드'</b> → <b>'설치'</b>를 누르세요.</p>
+<a class="btn" href="{test}" target="_blank" rel="noopener">② 앱 설치하기</a></section>
+<p class="tip">· 구글 로그인 화면이 나오면 휴대폰에 쓰는 구글 계정으로 로그인하세요.<br>· 2번에서 '앱을 찾을 수 없음'이 뜨면 1~2분 뒤에 다시 눌러 주세요.<br>· 어려우면 옆에 있는 선생님께 말씀해 주세요.</p>
+</main>
+<script>try{{var s1=document.getElementById('s1');if(localStorage.getItem('dolbom-install-1'))s1.classList.add('done');document.getElementById('b1').addEventListener('click',function(){{try{{localStorage.setItem('dolbom-install-1','1')}}catch(e){{}}setTimeout(function(){{s1.classList.add('done')}},500)}})}}catch(e){{}}</script>
+</body></html>"""
 # ---------- 이용약관 (Play 사용자 제작 콘텐츠 정책용 공개 페이지) ----------
 TERMS_UPDATED = "2026-12-11"
 @app.get("/terms", response_class=HTMLResponse)
