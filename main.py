@@ -420,7 +420,7 @@ class NameInput(BaseModel): name: str = Field(min_length=1, max_length=30)
 class PasswordChangeInput(BaseModel): current_password: str; new_password: str = Field(min_length=4, max_length=100)
 class CodeInput(BaseModel): code: str
 class RoleInput(BaseModel): role: str
-class DeleteAccountInput(BaseModel): password: str
+class DeleteAccountInput(BaseModel): password: str = ""; google_id_token: str = ""  # 구글로 가입한 사람은 비밀번호 대신 구글로 다시 확인해요
 @app.get("/api/auth/config")
 def auth_config(): return {"email_verification": mail_enabled()}
 @app.post("/api/auth/email-code")
@@ -564,7 +564,7 @@ def account_delete_page():
 <style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:0 auto;padding:24px 18px 60px;line-height:1.7;color:#1d2a3a;background:#f7faff}}h1{{color:#1f5fa8}}h2{{font-size:19px;margin-top:26px}}</style></head><body>
 <h1>함께 돌봄 계정 삭제 방법</h1>
 <h2>앱에서 직접 삭제하기</h2>
-<ol><li>함께 돌봄 앱에 로그인해요.</li><li>오른쪽 위 ⚙ <b>설정</b>을 눌러요.</li><li>맨 아래 <b>회원 탈퇴</b>에서 비밀번호를 넣고 <b>탈퇴</b>를 눌러요.</li></ol>
+<ol><li>함께 돌봄 앱에 로그인해요.</li><li>오른쪽 위 ⚙ <b>설정</b>을 눌러요.</li><li>맨 아래 <b>회원 탈퇴</b>에서 비밀번호를 넣고 <b>탈퇴</b>를 눌러요. 구글로 가입했다면 <b>Google 계정으로 확인하고 탈퇴</b>를 눌러요.</li></ol>
 <h2>앱 없이 요청하기</h2>{mail or "<p>앱 안의 설정 화면에서 탈퇴할 수 있어요.</p>"}
 <h2>삭제되는 정보</h2>
 <p>계정 정보(이름, 이메일, 전화번호, 출생연도), 건강 정보, 기분 기록, 퀘스트와 두뇌 체조 기록, 가족 일정, 내가 올린 가족 소식(글·사진·녹음)과 댓글·좋아요, 가족 연결 정보가 <b>바로 모두 삭제</b>되며 되돌릴 수 없어요. 따로 보관하는 정보는 없어요.</p>
@@ -623,7 +623,10 @@ def change_role(payload: RoleInput, user=Depends(current_user)):
     return {"user": profile(row)}
 @app.post("/api/account/delete")
 def delete_account(payload: DeleteAccountInput, user=Depends(current_user)):
-    if not password_ok(payload.password, user["password_hash"]): raise HTTPException(status_code=400, detail="비밀번호가 맞지 않아요.")
+    if payload.google_id_token:
+        info = verify_google_token(payload.google_id_token)
+        if info["email"].strip().lower() != user["email"].strip().lower(): raise HTTPException(status_code=400, detail="지금 로그인한 계정과 다른 구글 계정이에요.")
+    elif not password_ok(payload.password, user["password_hash"]): raise HTTPException(status_code=400, detail="비밀번호가 맞지 않아요.")
     uid = user["id"]
     with get_db() as conn:
         post_ids = [row["id"] for row in conn.execute("SELECT id FROM timeline_posts WHERE author_id = ?", (uid,)).fetchall()]
