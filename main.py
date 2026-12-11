@@ -103,6 +103,9 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS post_comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
             body TEXT NOT NULL, created_at TEXT NOT NULL, deleted_at TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS content_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL, target_type TEXT NOT NULL,
+            target_id INTEGER NOT NULL, target_author_id INTEGER, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS articles (
             id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
             body TEXT NOT NULL, category TEXT NOT NULL, source_name TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '',
@@ -520,6 +523,38 @@ def upcoming_plans(user=Depends(current_user)):
 # ---------- 개인정보처리방침 (Play Console 등록용 공개 페이지) ----------
 # 운영자 이름과 연락처는 코드에 적지 않고 서버 환경변수 PRIVACY_OWNER, PRIVACY_EMAIL로 넣어요.
 PRIVACY_UPDATED = "2026-12-11"
+# ---------- 이용약관 (Play 사용자 제작 콘텐츠 정책용 공개 페이지) ----------
+TERMS_UPDATED = "2026-12-11"
+@app.get("/terms", response_class=HTMLResponse)
+def terms_page():
+    from html import escape
+    owner = escape(os.environ.get("PRIVACY_OWNER", "함께 돌봄 운영팀")); email = escape(os.environ.get("PRIVACY_EMAIL", ""))
+    contact = f'<a href="mailto:{email}">{email}</a>' if email else "앱 안의 신고 버튼"
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>함께 돌봄 이용약관</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:760px;margin:0 auto;padding:24px 18px 60px;line-height:1.7;color:#1d2a3a;background:#f7faff}}h1{{color:#1f5fa8}}h2{{margin-top:26px;font-size:19px;border-left:4px solid #2169bd;padding-left:10px}}</style></head><body>
+<h1>함께 돌봄 이용약관</h1>
+<p>이 약관은 {owner}(이하 "운영자")가 제공하는 '함께 돌봄' 앱(이하 "서비스")을 이용하는 조건을 정합니다. 가입하거나 서비스를 이용하면 이 약관에 동의한 것으로 봅니다.</p>
+<h2>1. 서비스 내용</h2>
+<p>서비스는 어르신(돌봄이)과 가족(이음이)이 일상 퀘스트, 두뇌 체조, 기분 기록, 가족 일정과 소식을 나누도록 돕습니다. 서비스의 리포트와 신호는 참고 정보이며 의료적 진단이나 치료를 대신하지 않습니다.</p>
+<h2>2. 계정</h2>
+<p>이용자는 자신의 정보로 가입하고 계정을 안전하게 관리해야 합니다. 다른 사람의 정보로 가입하거나 계정을 넘겨서는 안 됩니다.</p>
+<h2>3. 금지되는 콘텐츠와 행동</h2>
+<p>가족 소식(글·사진·녹음), 댓글, 일정 등에 다음 내용을 올려서는 안 됩니다.</p>
+<ul><li>음란하거나 선정적인 내용, 신체 노출</li><li>폭력적이거나 잔인한 내용, 자해·자살을 부추기는 내용</li><li>욕설, 혐오, 차별, 괴롭힘, 위협</li><li>다른 사람의 개인정보나 사진을 동의 없이 올리는 행위</li><li>불법 행위, 사기, 광고·스팸</li><li>다른 사람의 저작권 등 권리를 침해하는 내용</li></ul>
+<p>운영자는 이런 콘텐츠에 대해 무관용 원칙을 적용합니다.</p>
+<h2>4. 신고와 차단</h2>
+<ul><li><b>신고</b>: 가족 소식 게시물이나 댓글을 열고 <b>🚩 신고</b>를 누르면 운영자에게 바로 알려집니다. 연락처: {contact}</li>
+<li><b>차단</b>: ⚙ 설정 → 연결된 가족 → <b>연결 해제(차단)</b>를 누르면 그 사용자와 더 이상 소식을 주고받지 않습니다.</li></ul>
+<p>운영자는 신고를 받으면 24시간 안에 확인하고, 약관을 어긴 콘텐츠는 삭제하며, 반복하거나 심각한 경우 해당 계정의 이용을 제한하거나 삭제할 수 있습니다.</p>
+<h2>5. 이용자의 콘텐츠</h2>
+<p>이용자가 올린 콘텐츠의 권리는 이용자에게 있습니다. 운영자는 서비스 제공(연결된 가족에게 보여 주기)에 필요한 범위에서만 이를 저장하고 표시합니다.</p>
+<h2>6. 탈퇴</h2>
+<p>이용자는 언제든지 ⚙ 설정 → 회원 탈퇴로 계정과 모든 기록을 삭제할 수 있습니다. 자세한 내용은 <a href="/account-delete">계정 삭제 안내</a>를 확인하세요.</p>
+<h2>7. 서비스의 변경과 중단</h2>
+<p>서비스는 연구·실증 목적으로 운영되며, 운영자는 필요한 경우 서비스 내용을 바꾸거나 중단할 수 있습니다. 중요한 변경은 앱 또는 이 페이지에서 미리 알립니다.</p>
+<h2>8. 개인정보</h2>
+<p>개인정보는 <a href="/privacy">개인정보처리방침</a>에 따라 처리합니다.</p>
+<p><small>시행일: {TERMS_UPDATED}</small></p></body></html>"""
 @app.get("/privacy", response_class=HTMLResponse)
 def privacy_page():
     from html import escape
@@ -636,6 +671,7 @@ def delete_account(payload: DeleteAccountInput, user=Depends(current_user)):
         conn.execute(f"DELETE FROM post_likes WHERE user_id = ? OR post_id IN ({marks})", (uid, *post_ids))
         conn.execute(f"DELETE FROM post_comments WHERE user_id = ? OR post_id IN ({marks})", (uid, *post_ids))
         conn.execute("DELETE FROM timeline_posts WHERE author_id = ?", (uid,))
+        conn.execute("DELETE FROM content_reports WHERE reporter_id = ? OR target_author_id = ?", (uid, uid))
         for table in ("sessions", "activities", "quests", "app_state", "user_app_state", "quest_progress", "quest_completions", "mood_checkins", "meetup_interests", "family_plans"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM email_codes WHERE email = ?", (user["email"],))
@@ -789,6 +825,26 @@ def delete_post(post_id: int, user=Depends(current_user)):
         if row["author_id"] != user["id"]: raise HTTPException(status_code=403, detail="내 게시물만 삭제할 수 있습니다.")
         conn.execute("UPDATE timeline_posts SET deleted_at = ? WHERE id = ?", (now(),post_id))
     return {"ok": True}
+class ReportInput(BaseModel): target_type: str; target_id: int; reason: str = Field(default="", max_length=300)
+@app.post("/api/reports")
+def report_content(payload: ReportInput, user=Depends(current_user)):
+    # 가족 소식 게시물·댓글 신고: 저장하고 운영자(ADMIN_EMAILS)에게 메일로 알려요.
+    with get_db() as conn:
+        if payload.target_type == "post":
+            row = allowed_post(payload.target_id, user, conn); author_id = row["author_id"]; snippet = f'{row["title"]} / {row["body"] or ""}'
+        elif payload.target_type == "comment":
+            row = conn.execute("SELECT * FROM post_comments WHERE id = ? AND deleted_at IS NULL", (payload.target_id,)).fetchone()
+            if not row: raise HTTPException(status_code=404, detail="댓글을 찾을 수 없습니다.")
+            allowed_post(row["post_id"], user, conn); author_id = row["user_id"]; snippet = row["body"]
+        else: raise HTTPException(status_code=400, detail="신고할 대상을 다시 골라 주세요.")
+        if author_id == user["id"]: raise HTTPException(status_code=400, detail="내가 쓴 글은 신고 대신 삭제할 수 있어요.")
+        report_id = conn.execute("INSERT INTO content_reports (reporter_id,target_type,target_id,target_author_id,reason,created_at) VALUES (?,?,?,?,?,?)", (user["id"], payload.target_type, payload.target_id, author_id, payload.reason.strip(), now())).lastrowid
+    if mail_enabled():
+        body = f"신고 번호: {report_id}\n대상: {payload.target_type} #{payload.target_id} (작성자 ID {author_id})\n신고자 ID: {user['id']}\n이유: {payload.reason.strip() or '(적지 않음)'}\n내용: {str(snippet)[:300]}\n\n24시간 안에 확인하고 필요하면 삭제해 주세요."
+        for admin in admin_emails():
+            try: send_mail(admin, f"[함께 돌봄] 콘텐츠 신고 #{report_id}", body)
+            except HTTPException: pass
+    return {"ok": True, "message": "신고가 접수됐어요. 운영자가 24시간 안에 확인할게요."}
 def image_type(data: bytes):
     # 사진과 녹음 파일을 실제 내용으로 구분합니다. (확장자나 요청 헤더는 믿지 않음)
     if data[:4] == b"\x1a\x45\xdf\xa3": return "audio/webm", ".webm"
