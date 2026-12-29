@@ -130,6 +130,7 @@ def init_db():
             ("timeline_posts", "source_progress_id", "INTEGER UNIQUE"),
             ("users", "email_verified", "INTEGER NOT NULL DEFAULT 0"),
             ("users", "absence_alert_off", "INTEGER NOT NULL DEFAULT 0"),
+            ("content_reports", "resolved_at", "TEXT"), ("content_reports", "resolution", "TEXT NOT NULL DEFAULT ''"),
         ]: add_column(conn, table, column, definition)
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -1293,6 +1294,7 @@ def guardian_report(days: int = 7, user=Depends(current_user)):
 # 행동 기록만 모아요: 접속(1분 단위), 두뇌 체조 수, 퀘스트 수. 질환·기분·글 내용 같은 민감정보는 쓰지 않아요.
 @app.post("/api/usage/ping")
 def usage_ping(user=Depends(current_user)):
+    if is_admin(user): return {"ok": True}  # 운영자 접속은 통계에 넣지 않아요
     t = datetime.now(KOREA)
     with get_db() as conn:
         conn.execute("INSERT OR IGNORE INTO usage_pings (user_id, minute, kdate, hour) VALUES (?,?,?,?)", (user["id"], t.strftime("%Y-%m-%d %H:%M"), t.date().isoformat(), t.hour))
@@ -1326,9 +1328,12 @@ def absent_seniors(conn):
 def admin_stats(user=Depends(require_admin)):
     today = datetime.fromisoformat(today_korea()).date(); since14 = (today - timedelta(days=13)).isoformat(); since90 = (today - timedelta(days=90)).isoformat()
     with get_db() as conn:
-        users = conn.execute("SELECT id, role, substr(created_at,1,10) AS d FROM users").fetchall()
+        admins = admin_emails()
+        users = [r for r in conn.execute("SELECT id, role, email, substr(created_at,1,10) AS d FROM users").fetchall() if r["email"].strip().lower() not in admins]
+        admin_ids = {r[0] for r in conn.execute("SELECT id, email FROM users").fetchall() if r[1].strip().lower() in admins}
         created = {r["id"]: r["d"] for r in users}
-        days = active_days(conn, since90)
+        days = {u: ds for u, ds in active_days(conn, since90).items() if u not in admin_ids}
+        open_reports = conn.execute("SELECT COUNT(*) FROM content_reports WHERE resolved_at IS NULL").fetchone()[0]
         series = []
         for i in range(13, -1, -1):
             d = (today - timedelta(days=i)).isoformat()
@@ -1361,7 +1366,7 @@ def admin_stats(user=Depends(require_admin)):
         "wau": sum(1 for ds in days.values() if any(d >= (today - timedelta(days=6)).isoformat() for d in ds)),
         "mau": sum(1 for ds in days.values() if any(d >= (today - timedelta(days=29)).isoformat() for d in ds)),
         "avg_minutes": avg_minutes, "revisit_rate": revisit, "retention": {"d1": retention(1), "d7": retention(7), "d30": retention(30)},
-        "series": series, "hours": hours, "absent": absent}
+        "series": series, "hours": hours, "absent": absent, "open_reports": open_reports}
 class AbsenceAlertInput(BaseModel): on: bool
 @app.patch("/api/account/absence-alert")
 def set_absence_alert(payload: AbsenceAlertInput, user=Depends(current_user)):
@@ -1418,3 +1423,38 @@ def collection(user=Depends(current_user)):
     unlocked = sum(1 for t in CAT_THRESHOLDS if points >= t)
     nxt = next((t for t in CAT_THRESHOLDS if points < t), None)
     return {"points": points, "parts": parts, "unlocked": unlocked, "total": len(CAT_THRESHOLDS), "next_at": nxt, "thresholds": CAT_THRESHOLDS}
+
+
+# ---------- 운영자: 신고 처리 ----------
+@app.get("/api/admin/reports")
+def admin_reports(status: str = "open", user=Depends(require_admin)):
+    where = "r.resolved_at IS NULL" if status == "open" else "r.resolved_at IS NOT NULL"
+    with get_db() as conn:
+        rows = conn.execute(f"""SELECT r.*, a.name AS reporter_name, b.name AS author_name FROM content_reports r
+            LEFT JOIN users a ON a.id = r.reporter_id LEFT JOIN users b ON b.id = r.target_author_id WHERE {where} ORDER BY r.id DESC LIMIT 100""").fetchall()
+        items = []
+        for r in rows:
+            if r["target_type"] == "post":
+                t = conn.execute("SELECT title, body, deleted_at FROM timeline_posts WHERE id = ?", (r["target_id"],)).fetchone()
+                text = f'{t["title"]} / {t["body"] or ""}' if t else ""; gone = not t or bool(t["deleted_at"])
+            else:
+                t = conn.execute("SELECT body, deleted_at FROM post_comments WHERE id = ?", (r["target_id"],)).fetchone()
+                text = t["body"] if t else ""; gone = not t or bool(t["deleted_at"])
+            items.append({"id": r["id"], "target_type": r["target_type"], "target_id": r["target_id"], "reason": r["reason"], "created_at": r["created_at"],
+                "reporter_name": r["reporter_name"] or "(탈퇴)", "author_name": r["author_name"] or "(탈퇴)", "content": text[:500], "content_deleted": gone,
+                "resolved_at": r["resolved_at"], "resolution": r["resolution"]})
+    return {"items": items}
+class ReportResolveInput(BaseModel): action: str  # delete(콘텐츠 숨김) | keep(문제없음)
+@app.post("/api/admin/reports/{report_id}/resolve")
+def admin_resolve_report(report_id: int, payload: ReportResolveInput, user=Depends(require_admin)):
+    if payload.action not in ("delete", "keep"): raise HTTPException(status_code=400, detail="처리 방법을 골라 주세요.")
+    with get_db() as conn:
+        r = conn.execute("SELECT * FROM content_reports WHERE id = ?", (report_id,)).fetchone()
+        if not r: raise HTTPException(status_code=404, detail="신고를 찾을 수 없어요.")
+        stamp = now()
+        if payload.action == "delete":
+            table = "timeline_posts" if r["target_type"] == "post" else "post_comments"
+            conn.execute(f"UPDATE {table} SET deleted_at = COALESCE(deleted_at, ?) WHERE id = ?", (stamp, r["target_id"]))
+        # 같은 콘텐츠에 들어온 신고는 한 번에 처리해요
+        conn.execute("UPDATE content_reports SET resolved_at = ?, resolution = ? WHERE target_type = ? AND target_id = ? AND resolved_at IS NULL", (stamp, payload.action, r["target_type"], r["target_id"]))
+    return {"ok": True}
