@@ -103,6 +103,13 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS post_comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
             body TEXT NOT NULL, created_at TEXT NOT NULL, deleted_at TEXT)""")
+        # 운영 통계용 접속 기록: 1분에 1줄 (앱을 켜 둔 동안 1분마다 보내요). 화면 내용이나 민감정보는 담지 않아요.
+        conn.execute("""CREATE TABLE IF NOT EXISTS usage_pings (
+            user_id INTEGER NOT NULL, minute TEXT NOT NULL, kdate TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (user_id, minute))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_kdate ON usage_pings (kdate)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS game_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, game TEXT NOT NULL, won INTEGER NOT NULL DEFAULT 0, kdate TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS absence_alerts (senior_id INTEGER NOT NULL, kdate TEXT NOT NULL, PRIMARY KEY (senior_id, kdate))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS content_reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL, target_type TEXT NOT NULL,
             target_id INTEGER NOT NULL, target_author_id INTEGER, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
@@ -122,6 +129,7 @@ def init_db():
             ("timeline_posts", "circle_senior_id", "INTEGER"), ("family_plans", "senior_id", "INTEGER"), ("quest_completions", "circle_senior_id", "INTEGER"),
             ("timeline_posts", "source_progress_id", "INTEGER UNIQUE"),
             ("users", "email_verified", "INTEGER NOT NULL DEFAULT 0"),
+            ("users", "absence_alert_off", "INTEGER NOT NULL DEFAULT 0"),
         ]: add_column(conn, table, column, definition)
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -228,7 +236,7 @@ def profile(row):
     with get_db() as conn: count = len(family_ids(conn, row["id"], row["role"]))
     col = lambda key, default=None: row[key] if key in row.keys() else default
     health = json.loads(col("health_json") or "{}") if col("health_json") else {}
-    return {"birth_year": col("birth_year"), "onboarded": bool(col("onboarded_at")), "health_consent": bool(col("health_consent_at")), "health": health, "id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"], "invite_code": row["invite_code"], "linked_user_id": row["linked_user_id"], "is_linked": count > 0, "family_count": count, "is_admin": is_admin(row), "email_verified": bool(row["email_verified"]) if "email_verified" in row.keys() else False, "phone": (row["phone"] if "phone" in row.keys() else "") or ""}
+    return {"birth_year": col("birth_year"), "onboarded": bool(col("onboarded_at")), "health_consent": bool(col("health_consent_at")), "health": health, "id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"], "invite_code": row["invite_code"], "linked_user_id": row["linked_user_id"], "is_linked": count > 0, "family_count": count, "is_admin": is_admin(row), "email_verified": bool(row["email_verified"]) if "email_verified" in row.keys() else False, "phone": (row["phone"] if "phone" in row.keys() else "") or "", "absence_alert": not bool(row["absence_alert_off"]) if "absence_alert_off" in row.keys() else True}
 def activity_owner(user): return user["linked_user_id"] if user["role"] == "guardian" and user["linked_user_id"] else user["id"]
 RELATION_PERIOD_DAYS = 7
 GUARDIAN_OVERVIEW_DAYS = 7
@@ -522,7 +530,7 @@ def upcoming_plans(user=Depends(current_user)):
     return [plan_dict(row, user["id"]) for row in rows]
 # ---------- 개인정보처리방침 (Play Console 등록용 공개 페이지) ----------
 # 운영자 이름과 연락처는 코드에 적지 않고 서버 환경변수 PRIVACY_OWNER, PRIVACY_EMAIL로 넣어요.
-PRIVACY_UPDATED = "2026-12-11"
+PRIVACY_UPDATED = "2026-12-29"
 # ---------- 설치 안내 (실증 현장 QR 1개용) ----------
 # 링크가 바뀌면 서버 환경변수 INSTALL_GROUP_URL, INSTALL_TEST_URL로 바꿀 수 있어요. (QR은 다시 인쇄하지 않아도 돼요)
 @app.get("/install", response_class=HTMLResponse)
@@ -596,7 +604,7 @@ def privacy_page():
 <tr><td>필수</td><td>이름, 이메일, 비밀번호(암호화하여 저장), 역할(돌봄이/이음이)</td><td>회원 가입, 로그인, 본인 확인</td></tr>
 <tr><td>선택</td><td>전화번호, 출생연도</td><td>가족 간 전화 연결, 리포트 해석</td></tr>
 <tr><td>민감정보(별도 동의)</td><td>기존 질환 등 건강 정보</td><td>활동 리포트의 기준점(베이스라인) 설정과 결과 해석</td></tr>
-<tr><td>서비스 이용 기록</td><td>기분 기록, 퀘스트 수행 기록, 두뇌 체조(인지 활동) 응답과 풀이 시간, 가족 일정, 가족 소식(글·사진·녹음), 댓글·좋아요, 가족 연결 정보</td><td>서비스 제공, 가족과의 공유, 활동 리포트 작성, 이음이에게 마음 상태 알림</td></tr></table>
+<tr><td>서비스 이용 기록</td><td>기분 기록, 퀘스트 수행 기록, 두뇌 체조(인지 활동) 응답과 풀이 시간, 앱 접속 시각과 이용 시간(1분 단위), 가족 일정, 가족 소식(글·사진·녹음), 댓글·좋아요, 가족 연결 정보</td><td>서비스 제공, 가족과의 공유, 활동 리포트 작성, 이음이에게 마음 상태 알림, 서비스 운영 통계(개인을 알아볼 수 없는 집계), 평소 접속 시간에 들어오지 않을 때 이음이에게 안부 알림</td></tr></table>
 <p>건강 정보는 따로 동의한 경우에만 수집하며, 동의하지 않아도 앱의 모든 기능을 쓸 수 있습니다. 앱의 리포트와 신호는 참고 정보이며 의료적 진단이 아닙니다.</p>
 <h2>2. 보유 및 이용 기간</h2>
 <p>회원 탈퇴 시까지 보유하며, 탈퇴하면 지체 없이 파기합니다. 건강 정보는 동의를 철회하면 즉시 삭제합니다(앱 설정 &gt; 나이·건강 정보 &gt; 동의 철회). 다른 법령에 보관 의무가 있으면 그 기간 동안 보관합니다.</p>
@@ -699,7 +707,8 @@ def delete_account(payload: DeleteAccountInput, user=Depends(current_user)):
         conn.execute(f"DELETE FROM post_comments WHERE user_id = ? OR post_id IN ({marks})", (uid, *post_ids))
         conn.execute("DELETE FROM timeline_posts WHERE author_id = ?", (uid,))
         conn.execute("DELETE FROM content_reports WHERE reporter_id = ? OR target_author_id = ?", (uid, uid))
-        for table in ("sessions", "activities", "quests", "app_state", "user_app_state", "quest_progress", "quest_completions", "mood_checkins", "meetup_interests", "family_plans"):
+        conn.execute("DELETE FROM absence_alerts WHERE senior_id = ?", (uid,))
+        for table in ("sessions", "activities", "quests", "app_state", "user_app_state", "quest_progress", "quest_completions", "mood_checkins", "meetup_interests", "family_plans", "usage_pings", "game_results"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM email_codes WHERE email = ?", (user["email"],))
         conn.execute("DELETE FROM family_links WHERE senior_id = ? OR guardian_id = ?", (uid, uid))
@@ -1278,3 +1287,134 @@ def guardian_report(days: int = 7, user=Depends(current_user)):
     if len(recommendations) < 3: recommendations.append({"title": "완료한 퀘스트를 함께 돌아봐 주세요", "reason": "작은 성취를 이야기로 나누면 다음 활동을 이어가기 좋아요.", "action": "quest"})
     if len(recommendations) < 3: recommendations.append({"title": "가족 소식에 마음을 남겨 보세요", "reason": "좋아요나 댓글 하나로 함께한 기록에 반응할 수 있어요.", "action": "timeline"})
     return {"period_start": start.isoformat(), "period_end": end.isoformat(), "activity_by_week": activity_by_week, "activity_accuracy": activity_accuracy, "mood_by_day": [{"date": row["checkin_date"], "mood": row["mood"]} for row in moods], "quests_by_week": list(quest_buckets.values()), "interactions": {"shared": shared, "comments": comments, "likes": likes}, "recommendations": recommendations[:3]}
+
+
+# ---------- 운영 통계 (관리자 대시보드) ----------
+# 행동 기록만 모아요: 접속(1분 단위), 두뇌 체조 수, 퀘스트 수. 질환·기분·글 내용 같은 민감정보는 쓰지 않아요.
+@app.post("/api/usage/ping")
+def usage_ping(user=Depends(current_user)):
+    t = datetime.now(KOREA)
+    with get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO usage_pings (user_id, minute, kdate, hour) VALUES (?,?,?,?)", (user["id"], t.strftime("%Y-%m-%d %H:%M"), t.date().isoformat(), t.hour))
+    return {"ok": True}
+def active_days(conn, since: str):
+    # 사용자별로 앱을 쓴 날짜 모음 (접속 기록 + 두뇌 체조 + 퀘스트)
+    days: dict[int, set] = {}
+    for uid, d in conn.execute("SELECT user_id, kdate FROM usage_pings WHERE kdate >= ? UNION SELECT user_id, substr(completed_at,1,10) FROM activities WHERE substr(completed_at,1,10) >= ? AND user_id IS NOT NULL UNION SELECT user_id, kdate FROM quest_completions WHERE kdate >= ? UNION SELECT user_id, kdate FROM game_results WHERE kdate >= ?", (since, since, since, since)).fetchall():
+        days.setdefault(uid, set()).add(d)
+    return days
+def usual_hours(conn, today: str):
+    # 돌봄이별 '평소 처음 들어오는 시각': 최근 14일 중 5일 이상 기록이 있을 때 그 중앙값
+    since = (datetime.fromisoformat(today) - timedelta(days=14)).date().isoformat(); result = {}
+    rows = conn.execute("SELECT p.user_id, p.kdate, MIN(p.hour) FROM usage_pings p JOIN users u ON u.id = p.user_id WHERE u.role = 'senior' AND p.kdate >= ? AND p.kdate < ? GROUP BY p.user_id, p.kdate", (since, today)).fetchall()
+    per: dict[int, list] = {}
+    for uid, _, h in rows: per.setdefault(uid, []).append(h)
+    for uid, hs in per.items():
+        if len(hs) >= 5: hs.sort(); result[uid] = hs[len(hs) // 2]
+    return result
+ABSENCE_GRACE_HOURS = 2
+def absent_seniors(conn):
+    now = datetime.now(KOREA); today = now.date().isoformat(); out = []
+    for uid, hour in usual_hours(conn, today).items():
+        if now.hour < hour + ABSENCE_GRACE_HOURS: continue
+        if conn.execute("SELECT 1 FROM usage_pings WHERE user_id = ? AND kdate = ?", (uid, today)).fetchone(): continue
+        row = conn.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()
+        last = conn.execute("SELECT MAX(minute) FROM usage_pings WHERE user_id = ?", (uid,)).fetchone()[0]
+        out.append({"id": uid, "name": row["name"] if row else "", "usual_hour": hour, "last_seen": last})
+    return out
+@app.get("/api/admin/stats")
+def admin_stats(user=Depends(require_admin)):
+    today = datetime.fromisoformat(today_korea()).date(); since14 = (today - timedelta(days=13)).isoformat(); since90 = (today - timedelta(days=90)).isoformat()
+    with get_db() as conn:
+        users = conn.execute("SELECT id, role, substr(created_at,1,10) AS d FROM users").fetchall()
+        created = {r["id"]: r["d"] for r in users}
+        days = active_days(conn, since90)
+        series = []
+        for i in range(13, -1, -1):
+            d = (today - timedelta(days=i)).isoformat()
+            active = [u for u, ds in days.items() if d in ds]
+            series.append({"date": d, "active": len(active), "new": sum(1 for v in created.values() if v == d),
+                "minutes": conn.execute("SELECT COUNT(*) FROM usage_pings WHERE kdate = ?", (d,)).fetchone()[0],
+                "brain": conn.execute("SELECT COUNT(*) FROM activities WHERE substr(completed_at,1,10) = ?", (d,)).fetchone()[0],
+                "quests": conn.execute("SELECT COUNT(*) FROM quest_completions WHERE kdate = ?", (d,)).fetchone()[0],
+                "games": conn.execute("SELECT COUNT(*) FROM game_results WHERE kdate = ?", (d,)).fetchone()[0]})
+        t = today.isoformat(); active_today = [u for u, ds in days.items() if t in ds]
+        new_today = sum(1 for u in active_today if created.get(u) == t)
+        recent = {u: {d for d in ds if d >= since14} for u, ds in days.items()}; recent = {u: ds for u, ds in recent.items() if ds}
+        revisit = round(100 * sum(1 for ds in recent.values() if len(ds) >= 2) / len(recent)) if recent else None
+        pinged = conn.execute("SELECT COUNT(*) AS m, COUNT(DISTINCT user_id || kdate) AS ud FROM usage_pings WHERE kdate >= ?", ((today - timedelta(days=6)).isoformat(),)).fetchone()
+        avg_minutes = round(pinged["m"] / pinged["ud"], 1) if pinged["ud"] else None
+        def retention(n):
+            cohort = [u for u, d in created.items() if d and d <= (today - timedelta(days=n)).isoformat() and d >= since90]
+            if not cohort: return None
+            kept = 0
+            for u in cohort:
+                start = datetime.fromisoformat(created[u]).date() + timedelta(days=n)
+                window = {(start + timedelta(days=k)).isoformat() for k in range(7)}
+                if days.get(u, set()) & window: kept += 1
+            return {"rate": round(100 * kept / len(cohort)), "cohort": len(cohort)}
+        hours = [0] * 24
+        for h, c in conn.execute("SELECT hour, COUNT(*) FROM usage_pings WHERE kdate >= ? GROUP BY hour", (since14,)).fetchall(): hours[h] = c
+        absent = absent_seniors(conn)
+    return {"generated_at": now(), "totals": {"users": len(users), "seniors": sum(1 for r in users if r["role"] == "senior"), "guardians": sum(1 for r in users if r["role"] == "guardian")},
+        "today": {"active": len(active_today), "new": new_today, "returning": len(active_today) - new_today},
+        "wau": sum(1 for ds in days.values() if any(d >= (today - timedelta(days=6)).isoformat() for d in ds)),
+        "mau": sum(1 for ds in days.values() if any(d >= (today - timedelta(days=29)).isoformat() for d in ds)),
+        "avg_minutes": avg_minutes, "revisit_rate": revisit, "retention": {"d1": retention(1), "d7": retention(7), "d30": retention(30)},
+        "series": series, "hours": hours, "absent": absent}
+class AbsenceAlertInput(BaseModel): on: bool
+@app.patch("/api/account/absence-alert")
+def set_absence_alert(payload: AbsenceAlertInput, user=Depends(current_user)):
+    with get_db() as conn:
+        conn.execute("UPDATE users SET absence_alert_off = ? WHERE id = ?", (0 if payload.on else 1, user["id"]))
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return {"user": profile(row)}
+def absence_check_once():
+    # 평소 시간에 들어오지 않은 돌봄이가 있으면, 연결된 이음이에게 하루 한 번 이메일로 알려요. (서버 환경변수 ABSENCE_ALERTS=1 일 때만)
+    if os.environ.get("ABSENCE_ALERTS") != "1" or not mail_enabled(): return 0
+    sent = 0; today = today_korea()
+    with get_db() as conn:
+        for item in absent_seniors(conn):
+            if conn.execute("SELECT 1 FROM absence_alerts WHERE senior_id = ? AND kdate = ?", (item["id"], today)).fetchone(): continue
+            conn.execute("INSERT INTO absence_alerts (senior_id, kdate) VALUES (?,?)", (item["id"], today)); conn.commit()
+            for gid in family_ids(conn, item["id"], "senior"):
+                g = conn.execute("SELECT * FROM users WHERE id = ?", (gid,)).fetchone()
+                if not g or g["absence_alert_off"]: continue
+                try: send_mail(g["email"], f"[함께 돌봄] {item['name']}님께 안부를 전해 보세요", f"{g['name']}님, 안녕하세요.\n\n{item['name']}님이 평소에는 {item['usual_hour']}시쯤 함께 돌봄을 여시는데, 오늘은 아직 들어오지 않으셨어요.\n바쁘신 날일 수도 있어요. 편하실 때 안부 전화 한 통 어떠세요?\n\n이 알림은 앱 ⚙ 설정 > '접속 알림 받기'에서 끌 수 있어요.\n함께 돌봄 드림"); sent += 1
+                except HTTPException: pass
+    return sent
+def _absence_loop():
+    while True:
+        try: absence_check_once()
+        except Exception as error: print(f"[ABSENCE_ERROR] {error!r}", flush=True)
+        time.sleep(15 * 60)
+if os.environ.get("ABSENCE_ALERTS") == "1":
+    import threading
+    threading.Thread(target=_absence_loop, daemon=True).start()
+
+
+# ---------- 놀이(게임)와 고양이 모으기 ----------
+GAMES = {"omok": "오목", "memory": "짝 맞추기", "yut": "윷놀이"}
+GAME_POINTS_PER_DAY = 3  # 놀이는 하루 3판까지만 고양이 점수에 넣어요 (퀘스트가 중심이 되도록)
+# 점수 = 퀘스트 완료 수 + 두뇌 체조 한 날 수 + 놀이 판 수(하루 최대 3). 점수가 기준을 넘을 때마다 새 고양이를 만나요.
+CAT_THRESHOLDS = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78]
+class GameResultInput(BaseModel): game: str; won: bool = False
+@app.post("/api/games/result")
+def save_game_result(payload: GameResultInput, user=Depends(current_user)):
+    if payload.game not in GAMES: raise HTTPException(status_code=400, detail="알 수 없는 놀이예요.")
+    with get_db() as conn:
+        conn.execute("INSERT INTO game_results (user_id, game, won, kdate, created_at) VALUES (?,?,?,?,?)", (user["id"], payload.game, int(payload.won), today_korea(), now()))
+    return collection(user)
+def collection_points(conn, uid: int):
+    quests = conn.execute("SELECT COUNT(*) FROM quest_completions WHERE user_id = ?", (uid,)).fetchone()[0]
+    brain_days = conn.execute("SELECT COUNT(DISTINCT substr(completed_at,1,10)) FROM activities WHERE user_id = ?", (uid,)).fetchone()[0]
+    games = sum(min(c, GAME_POINTS_PER_DAY) for (c,) in conn.execute("SELECT COUNT(*) FROM game_results WHERE user_id = ? GROUP BY kdate", (uid,)).fetchall())
+    wins = conn.execute("SELECT COUNT(*) FROM game_results WHERE user_id = ? AND won = 1", (uid,)).fetchone()[0]
+    return {"quests": quests, "brain_days": brain_days, "games": games, "wins": wins}
+@app.get("/api/collection")
+def collection(user=Depends(current_user)):
+    with get_db() as conn: parts = collection_points(conn, activity_owner(user))
+    points = parts["quests"] + parts["brain_days"] + parts["games"]
+    unlocked = sum(1 for t in CAT_THRESHOLDS if points >= t)
+    nxt = next((t for t in CAT_THRESHOLDS if points < t), None)
+    return {"points": points, "parts": parts, "unlocked": unlocked, "total": len(CAT_THRESHOLDS), "next_at": nxt, "thresholds": CAT_THRESHOLDS}
